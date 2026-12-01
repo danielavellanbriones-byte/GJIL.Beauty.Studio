@@ -195,8 +195,11 @@
                         </div>
                         <div>
                             <label for="cita-hora" class="block text-xs font-semibold uppercase tracking-wider text-lumina-muted mb-1.5">Hora *</label>
-                            <input id="cita-hora" name="hora" type="time" required
+                            <select id="cita-hora" name="hora" required disabled
                                 class="w-full px-4 py-3 rounded-xl bg-lumina-cream border border-lumina-blush text-lumina-ink focus:outline-none focus:border-lumina-rose focus:ring-2 focus:ring-lumina-rose/20 transition">
+                                <option value="">Primero selecciona un servicio y una fecha</option>
+                            </select>
+                            <p id="disponibilidad-info" class="mt-1.5 text-[11px] text-lumina-muted" aria-live="polite">Los horarios se mostrarán según la duración del servicio.</p>
                         </div>
                     </div>
 
@@ -414,7 +417,8 @@
             doc,
             query,
             orderBy,
-            serverTimestamp
+            serverTimestamp,
+            runTransaction
         } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 
         // El catálogo se administra desde el panel privado y se almacena en Firestore.
@@ -498,6 +502,7 @@
         const db = getFirestore(app);
         const reservasRef = collection(db, "reservas");
         const serviciosRef = collection(db, "servicios");
+        const ocupacionRef = collection(db, "ocupacion_citas");
         const tablaServiciosAdmin = document.getElementById("tabla-servicios-admin");
         const formServicioAdmin = document.getElementById("form-servicio-admin");
         const servicioAdminFeedback = document.getElementById("servicio-admin-feedback");
@@ -601,8 +606,88 @@
         const filtroEstado = document.getElementById("filtro-estado");
 
         let registrosCache = [];
+        const selectorHora = document.getElementById("cita-hora");
+        const selectorFecha = document.getElementById("cita-fecha");
+        const disponibilidadInfo = document.getElementById("disponibilidad-info");
+        const SLOT_MINUTES = 15;
 
-        // Guardar cita en Firestore
+        // Horarios de atención: lunes a viernes 14h00-19h00; sábados y domingos 09h00-18h00.
+        function minutosDuracionServicio(servicio) {
+            const raw = String(servicio?.tiempoEstimado || servicio?.duracion || "").toLowerCase();
+            if (!raw) return 0;
+            let total = 0;
+            const horas = raw.match(/(\d+(?:[.,]\d+)?)\s*(?:h|hora|horas)/);
+            const minutos = raw.match(/(\d+)\s*(?:m|min|mins|minuto|minutos)/);
+            if (horas) total += Math.round(parseFloat(horas[1].replace(',', '.')) * 60);
+            if (minutos) total += parseInt(minutos[1], 10);
+            if (!horas && !minutos) {
+                const soloNumero = raw.match(/^\s*(\d+)\s*$/);
+                if (soloNumero) total = parseInt(soloNumero[1], 10);
+            }
+            return total > 0 ? Math.ceil(total / SLOT_MINUTES) * SLOT_MINUTES : 0;
+        }
+        function horaAMinutos(hora) {
+            const [h, m] = String(hora || "").split(":").map(Number);
+            return (h || 0) * 60 + (m || 0);
+        }
+        function minutosAHora(minutos) {
+            return `${String(Math.floor(minutos / 60)).padStart(2, "0")}:${String(minutos % 60).padStart(2, "0")}`;
+        }
+        function duracionDeReserva(registro) {
+            if (Number(registro.duracionMinutos) > 0) return Number(registro.duracionMinutos);
+            const srv = SERVICIOS.find(x => x.nombre === registro.servicio);
+            return minutosDuracionServicio(srv) || 60;
+        }
+        function reservasActivasDelDia(fecha) {
+            return registrosCache.filter(r => r.fecha === fecha && !["cancelada", "cancelado", "anulada", "anulado"].includes(String(r.estado || "pendiente").toLowerCase()));
+        }
+        function actualizarHorariosDisponibles() {
+            const fecha = selectorFecha.value;
+            const servicio = SERVICIOS.find(x => x.nombre === selectServicio.value && x.activo !== false);
+            const duracion = minutosDuracionServicio(servicio);
+            selectorHora.innerHTML = "";
+            selectorHora.disabled = true;
+            if (!fecha || !servicio) {
+                selectorHora.add(new Option("Selecciona servicio y fecha", ""));
+                disponibilidadInfo.textContent = "Selecciona primero el servicio y la fecha para consultar los horarios.";
+                return;
+            }
+            if (!duracion) {
+                selectorHora.add(new Option("Duración no configurada", ""));
+                disponibilidadInfo.textContent = "Este servicio no tiene una duración reconocible. En el panel privado indica, por ejemplo, 30 minutos, 1 hora o 1 hora 30 minutos.";
+                return;
+            }
+            const [yy, mm, dd] = fecha.split("-").map(Number);
+            const diaSemana = new Date(yy, mm - 1, dd).getDay();
+            const apertura = diaSemana >= 1 && diaSemana <= 5 ? 14 * 60 : 9 * 60;
+            const cierre = diaSemana >= 1 && diaSemana <= 5 ? 19 * 60 : 18 * 60;
+            const ocupadas = reservasActivasDelDia(fecha).map(r => ({ inicio: horaAMinutos(r.hora), fin: horaAMinutos(r.hora) + duracionDeReserva(r) }));
+            const hoy = new Date();
+            const hoyTexto = `${hoy.getFullYear()}-${String(hoy.getMonth()+1).padStart(2,"0")}-${String(hoy.getDate()).padStart(2,"0")}`;
+            const ahoraMinutos = hoy.getHours() * 60 + hoy.getMinutes();
+            const opciones = [];
+            for (let inicio = apertura; inicio + duracion <= cierre; inicio += SLOT_MINUTES) {
+                if (fecha === hoyTexto && inicio <= ahoraMinutos) continue;
+                const fin = inicio + duracion;
+                if (ocupadas.some(o => inicio < o.fin && fin > o.inicio)) continue;
+                opciones.push(minutosAHora(inicio));
+            }
+            if (!opciones.length) {
+                selectorHora.add(new Option("No hay horarios disponibles", ""));
+                disponibilidadInfo.textContent = `Atención ${diaSemana >= 1 && diaSemana <= 5 ? "14:00 a 19:00" : "09:00 a 18:00"}. No quedan espacios para este servicio en la fecha seleccionada.`;
+                return;
+            }
+            selectorHora.add(new Option("Selecciona una hora disponible", ""));
+            opciones.forEach(h => selectorHora.add(new Option(h, h)));
+            selectorHora.disabled = false;
+            disponibilidadInfo.textContent = `Duración: ${duracion} min. Horario de atención: ${diaSemana >= 1 && diaSemana <= 5 ? "14:00–19:00" : "09:00–18:00"}. Los horarios ocupados no aparecen.`;
+        }
+        selectServicio.addEventListener("change", actualizarHorariosDisponibles);
+        selectorFecha.addEventListener("change", actualizarHorariosDisponibles);
+        const fechaHoy = new Date();
+        selectorFecha.min = `${fechaHoy.getFullYear()}-${String(fechaHoy.getMonth()+1).padStart(2,"0")}-${String(fechaHoy.getDate()).padStart(2,"0")}`;
+
+        // Guardar la cita y bloquear atómicamente cada tramo de 15 minutos en Firestore.
         form.addEventListener("submit", async (e) => {
             e.preventDefault();
             feedbackEl.textContent = "";
@@ -618,20 +703,37 @@
                 hora: form.hora.value,
                 notas: form.notas.value.trim(),
                 estado: "pendiente",
+                duracionMinutos: minutosDuracionServicio(SERVICIOS.find(x => x.nombre === selectServicio.value)),
                 creadoEn: serverTimestamp()
             };
 
             try {
-                await addDoc(reservasRef, data);
+                const duracion = data.duracionMinutos;
+                if (!data.fecha || !data.hora || !duracion) throw new Error("Selecciona un servicio con duración y un horario disponible.");
+                const inicio = horaAMinutos(data.hora);
+                const lockIds = [];
+                for (let t = inicio; t < inicio + duracion; t += SLOT_MINUTES) {
+                    lockIds.push(`${data.fecha}_${minutosAHora(t).replace(":", "-")}`);
+                }
+                const reservaDoc = doc(reservasRef);
+                await runTransaction(db, async (transaction) => {
+                    const lockRefs = lockIds.map(id => doc(ocupacionRef, id));
+                    const lockSnapshots = await Promise.all(lockRefs.map(ref => transaction.get(ref)));
+                    if (lockSnapshots.some(snap => snap.exists())) throw new Error("HORARIO_OCUPADO");
+                    transaction.set(reservaDoc, { ...data, bloqueos: lockIds });
+                    lockRefs.forEach((ref) => transaction.set(ref, { reservaId: reservaDoc.id, fecha: data.fecha, creadoEn: serverTimestamp() }));
+                });
                 form.reset();
                 selectServicio.value = "";
                 inputPrecio.value = "0";
+                actualizarHorariosDisponibles();
                 feedbackEl.className = "text-xs text-center min-h-[1.25rem] font-medium text-emerald-700";
-                feedbackEl.textContent = "✓ Cita guardada en Firebase correctamente.";
+                feedbackEl.textContent = "✓ Cita guardada. El horario quedó bloqueado para evitar reservas simultáneas.";
             } catch (err) {
                 console.error("Error al guardar:", err);
                 feedbackEl.className = "text-xs text-center min-h-[1.25rem] font-medium text-rose-700";
-                feedbackEl.textContent = "Error al guardar. Revisa tus credenciales de Firebase.";
+                feedbackEl.textContent = err.message === "HORARIO_OCUPADO" ? "Ese horario acaba de ser reservado por otra persona. Selecciona otro horario disponible." : (err.message || "Error al guardar. Revisa la conexión y los permisos de Firebase.");
+                actualizarHorariosDisponibles();
             } finally {
                 btnGuardar.disabled = false;
                 btnGuardar.classList.remove("opacity-70");
@@ -646,6 +748,7 @@
             statusText.textContent = "On Line!!";
 
             registrosCache = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
+            actualizarHorariosDisponibles();
             actualizarKPIs(registrosCache);
             renderizarLista();
         }, (err) => {
@@ -837,7 +940,16 @@
 
                 card.querySelector(".btn-eliminar").addEventListener("click", async () => {
                     try {
-                        await deleteDoc(doc(db, "reservas", item.id));
+                        const reservaRef = doc(db, "reservas", item.id);
+                        const lockIds = Array.isArray(item.bloqueos) ? item.bloqueos : [];
+                        await runTransaction(db, async (transaction) => {
+                            const lockRefs = lockIds.map(id => doc(ocupacionRef, id));
+                            const lockSnaps = await Promise.all(lockRefs.map(ref => transaction.get(ref)));
+                            lockRefs.forEach((ref, index) => {
+                                if (lockSnaps[index].exists() && lockSnaps[index].data().reservaId === item.id) transaction.delete(ref);
+                            });
+                            transaction.delete(reservaRef);
+                        });
                     } catch (err) {
                         console.error("Error al eliminar:", err);
                     }
